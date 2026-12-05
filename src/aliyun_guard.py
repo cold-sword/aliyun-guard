@@ -29,6 +29,10 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
+import aliyun_rpc
+import cdt_engine
+import cdt_panel
+import notify_templates
 
 try:
     import fcntl
@@ -108,6 +112,11 @@ DEFAULT_CONFIG = {
     },
     "s3_backup": dict(s3_backup.DEFAULT_CONFIG),
     "users": [],
+    "accounts": [],
+    "groups": [],
+    "domains": [],
+    "cdt": dict(cdt_engine.DEFAULT_CDT_CONFIG),
+    "cdt_last_planned_at": "",
 }
 
 DEFAULT_BILLING = {
@@ -118,6 +127,20 @@ DEFAULT_BILLING = {
     "currency_code": "CNY",
     "currency_symbol": "¥",
 }
+
+# 站点在本程序里有两种叫法：调度面板用 cn/global，经典控制台的账单预设用
+# china/international。它们描述的是同一件事，混着存会让「站点」显示与账单币种
+# 对不上（国际站 + ¥，或中国站 + $）。规范定义放在 aliyun_rpc，这里是转发，
+# 保证 cdt_panel（只 import aliyun_rpc）与面板层用同一份判定。
+SITE_KEYS = aliyun_rpc.SITE_KEYS
+SITE_ALIASES = aliyun_rpc.SITE_ALIASES
+SITE_BILLING_PRESETS = aliyun_rpc.SITE_BILLING_PRESETS
+site_key = aliyun_rpc.site_key
+normalize_site = aliyun_rpc.normalize_site
+site_from_billing = aliyun_rpc.site_from_billing
+site_for_region = aliyun_rpc.site_for_region
+billing_for_site = aliyun_rpc.billing_for_site
+
 
 DEFAULT_SCHEDULE = {
     "enabled": False,
@@ -306,8 +329,233 @@ def load_json(path, default):
 
 def load_config():
     config = deep_merge(DEFAULT_CONFIG, load_json(CONFIG_FILE, DEFAULT_CONFIG))
+    sync_account_views(config)
     validate_config(config)
     config["telegram"]["node_urls"] = telegram_node_urls(config["telegram"])
+    return config
+
+
+def sync_account_views(config, source=None):
+    """Keep ``accounts`` and ``users`` describing the same instances.
+
+    The scheduling panel edits ``accounts``; the classic console, the daemon
+    cycle, the bot and the backup format all read ``users``. Two separate
+    stores drift apart, so every save path calls this to write both sides.
+
+    ``source`` names the side that was just edited and therefore wins when the
+    two disagree (``"users"`` from the classic console, ``"accounts"`` from the
+    scheduling panel). ``None`` means load time: no side is authoritative, so
+    each field is taken from whichever side actually holds a value and stored
+    values are never replaced by stale defaults.
+
+    Shared fields map 1:1: name/ak/sk/region/instance_id and
+    ``quota_gb`` <-> ``traffic_limit_gb``. Fields that only the classic console
+    has (actions_enabled, instance_log_enabled, paused, billing, schedule,
+    stop_mode, site) stay on ``users`` and are carried over untouched.
+
+    Idempotent, and only mutates the dict it is given; nothing is written to
+    disk here.
+    """
+    users = config.get("users")
+    if not isinstance(users, list):
+        users = []
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+
+    # Classic-only install: no accounts yet. Import every classic instance so
+    # the scheduling panel can see them, and leave the users list untouched —
+    # rebuilding it from an empty accounts list would wipe the configuration.
+    if not accounts:
+        for user in users:
+            if not isinstance(user, dict):
+                continue
+            instance_id = str(user.get("instance_id") or "").strip()
+            if not instance_id:
+                continue
+            try:
+                quota = float(user.get("traffic_limit_gb") or 200)
+            except (TypeError, ValueError):
+                quota = 200.0
+            accounts.append(
+                {
+                    "id": instance_id,
+                    "name": str(user.get("name") or instance_id),
+                    "access_key_id": str(user.get("ak") or ""),
+                    "access_key_secret": str(user.get("sk") or ""),
+                    "region": str(user.get("region") or ""),
+                    "instance_id": instance_id,
+                    "quota_gb": quota,
+                    "site": normalize_site(
+                        user.get("site") or site_from_billing(user.get("billing"))
+                    ),
+                    "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                    "billing_enabled": bool(user.get("billing_enabled", True)),
+                    "group_ids": list(user.get("group_ids") or []),
+                }
+            )
+        config["accounts"] = accounts
+        return config
+
+    by_instance = {}
+    for user in users:
+        if not isinstance(user, dict):
+            continue
+        key = str(user.get("instance_id") or "").strip()
+        if key:
+            by_instance[key] = user
+
+    def pick(account, user, user_key, account_key):
+        acc_val = account.get(account_key)
+        user_val = user.get(user_key)
+        if source == "accounts":
+            return acc_val if acc_val not in (None, "") else user_val
+        if source == "users":
+            return user_val if user_val not in (None, "") else acc_val
+        # Load time: a present user value wins, so a value saved by the
+        # classic console is never reverted to a stale account copy.
+        if user_val not in (None, ""):
+            return user_val
+        return acc_val
+
+    def as_float(value):
+        if value in (None, ""):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def resolve_site(account, user):
+        """站点只有一个真源，谁刚被编辑就以谁为准。
+
+        经典控制台写的是 ``billing.site``（china/international），调度面板写的是
+        ``site``（cn/global）。两者都要读，否则改动一侧另一侧永远显示旧值。
+
+        加载时（source=None）以 ``users.billing.site`` 为准：经典控制台每次保存
+        都会把整套账单预设（site/endpoint/region/currency_code）写全，那是有据可查
+        的用户选择；``accounts.site`` 只是由它派生出来的镜像，旧版本还曾在这里
+        写死默认值，不能反压回去。地域只做最后兜底，因为 cn-hongkong 在中国站与
+        国际站都能买到，它不构成站点证据。
+        """
+        account_site = site_key(account.get("site")) if isinstance(account, dict) else None
+        user_site = site_key(user.get("site"))
+        user_billing_site = site_from_billing(user.get("billing"))
+        region_site = site_for_region(
+            (user.get("region") if isinstance(user, dict) else None)
+            or (account.get("region") if isinstance(account, dict) else None)
+        )
+        if source == "accounts":
+            return account_site or user_site or user_billing_site or region_site or "global"
+        if source == "users":
+            return user_billing_site or user_site or account_site or region_site or "global"
+        return (
+            user_billing_site
+            or user_site
+            or account_site
+            or region_site
+            or "global"
+        )
+
+    def apply_billing_site(row, site, override_custom=False):
+        """把规范站点同步进账单预设，让币种与站点一致。
+
+        自定义账单（site=custom、手工 endpoint）默认保留；调度面板只提供
+        cn/global 两个选项，用户在那一侧选了站点就是要放弃自定义预设。
+        """
+        billing = row.get("billing")
+        if not isinstance(billing, dict):
+            billing = dict(DEFAULT_BILLING)
+            row["billing"] = billing
+        if site_key(billing.get("site")) is None and not override_custom:
+            return
+        preset = SITE_BILLING_PRESETS[site]
+        for key in ("site", "endpoint", "region", "currency_code", "currency_symbol"):
+            billing[key] = preset[key]
+        billing.setdefault("enabled", True)
+
+    rebuilt = []
+    seen = set()
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        instance_id = str(account.get("instance_id") or "").strip()
+        if not instance_id or instance_id in seen:
+            continue
+        seen.add(instance_id)
+        user = by_instance.get(instance_id, {})
+
+        acc_quota = as_float(account.get("quota_gb"))
+        user_quota = as_float(user.get("traffic_limit_gb"))
+        if source == "users" and user_quota is not None:
+            quota_value = user_quota
+        elif acc_quota is not None:
+            quota_value = acc_quota
+        elif user_quota is not None:
+            quota_value = user_quota
+        else:
+            quota_value = 200.0
+
+        site = resolve_site(account, user)
+
+        row = {
+            "name": pick(account, user, "name", "name") or instance_id,
+            "ak": pick(account, user, "ak", "access_key_id") or "",
+            "sk": pick(account, user, "sk", "access_key_secret") or "",
+            "region": pick(account, user, "region", "region") or "",
+            "instance_id": instance_id,
+            "traffic_limit_gb": quota_value,
+            "actions_enabled": bool(user.get("actions_enabled", True)),
+            "paused": bool(user.get("paused", False)),
+            "instance_log_enabled": bool(user.get("instance_log_enabled", False)),
+            "site": site,
+        }
+        for key in ("stop_mode", "billing", "schedule"):
+            if user.get(key) is not None:
+                row[key] = user[key]
+        apply_billing_site(row, site, override_custom=(source == "accounts"))
+        rebuilt.append(row)
+
+        # Mirror the merged result back so both stores agree after this call.
+        account["name"] = row["name"]
+        account["access_key_id"] = row["ak"]
+        account["access_key_secret"] = row["sk"]
+        account["region"] = row["region"]
+        account["instance_id"] = instance_id
+        account["quota_gb"] = quota_value
+        account["site"] = site
+        account.setdefault("id", instance_id)
+        account.setdefault("ddns_enabled", True)
+        account.setdefault("billing_enabled", True)
+        account.setdefault("group_ids", [])
+
+    # A users row with no accounts twin becomes an account, so a classic-only
+    # install (or an instance added in the classic console) is visible in the
+    # scheduling panel.
+    for instance_id, user in by_instance.items():
+        if instance_id in seen:
+            continue
+        quota = as_float(user.get("traffic_limit_gb"))
+        accounts.append(
+            {
+                "id": instance_id,
+                "name": str(user.get("name") or instance_id),
+                "access_key_id": str(user.get("ak") or ""),
+                "access_key_secret": str(user.get("sk") or ""),
+                "region": str(user.get("region") or ""),
+                "instance_id": instance_id,
+                "quota_gb": quota if quota is not None else 200.0,
+                "site": normalize_site(
+                    user.get("site") or site_from_billing(user.get("billing"))
+                ),
+                "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                "billing_enabled": bool(user.get("billing_enabled", True)),
+                "group_ids": list(user.get("group_ids") or []),
+            }
+        )
+
+    config["users"] = rebuilt
+    config["accounts"] = accounts
     return config
 
 
@@ -496,6 +744,61 @@ def validate_config(config):
                 normalize_stop_mode(user["stop_mode"])
             except GuardError as exc:
                 raise GuardError("第 {} 个实例的停机模式无效: {}".format(index, exc))
+    validate_cdt_config(config)
+
+
+def validate_cdt_config(config):
+    """Validate the account/group/domain blocks used by CDT scheduling."""
+    for field, label in (
+        ("accounts", "账号"),
+        ("groups", "分组"),
+        ("domains", "域名"),
+    ):
+        value = config.get(field, [])
+        if value is None:
+            config[field] = []
+            continue
+        if not isinstance(value, list):
+            raise GuardError("{} 必须是数组".format(field))
+    accounts = config.get("accounts") or []
+    seen = set()
+    for index, account in enumerate(accounts, 1):
+        if not isinstance(account, dict):
+            raise GuardError("第 {} 个账号不是对象".format(index))
+        for field in ("name", "access_key_id", "access_key_secret", "region", "instance_id"):
+            if not str(account.get(field, "")).strip():
+                raise GuardError("第 {} 个账号缺少 {}".format(index, field))
+        identity = (
+            str(account["access_key_id"]).strip(),
+            str(account["region"]).strip(),
+            str(account["instance_id"]).strip(),
+        )
+        if identity in seen:
+            raise GuardError("第 {} 个账号重复配置".format(index))
+        seen.add(identity)
+        try:
+            quota = float(account.get("quota_gb", 200) or 200)
+        except (TypeError, ValueError):
+            raise GuardError("第 {} 个账号的 quota_gb 无效".format(index))
+        if quota <= 0:
+            raise GuardError("第 {} 个账号的 quota_gb 必须大于 0".format(index))
+        if "ddns_enabled" in account and not isinstance(account["ddns_enabled"], bool):
+            raise GuardError("第 {} 个账号的 ddns_enabled 必须是布尔值".format(index))
+        groups = account.get("group_ids") or []
+        if not isinstance(groups, list):
+            raise GuardError("第 {} 个账号的 group_ids 必须是数组".format(index))
+        on_time = str(account.get("daily_on_time") or "")
+        off_time = str(account.get("daily_off_time") or "")
+        for value, label in ((on_time, "开机时间"), (off_time, "关机时间")):
+            if value:
+                try:
+                    normalize_schedule_time(value, label)
+                except GuardError as exc:
+                    raise GuardError("第 {} 个账号的{}".format(index, exc))
+    try:
+        cdt_engine.validate_cdt_config(config)
+    except cdt_engine.CdtEngineError as exc:
+        raise GuardError(str(exc))
 
 
 def validate_telegram_config(telegram):
@@ -2583,7 +2886,212 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
             "cycle_error" if error_count else "cycle_ok",
             "{} 个错误".format(error_count) if error_count else "检测完成",
         )
+    # ``no_notify`` only suppresses outbound messages; the scheduling round
+    # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
+    # silently skip every DNS/switch decision. The cycle lock is already held
+    # here, so call the panel layer directly instead of re-entering the lock.
+    try:
+        run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=not no_notify,
+            force=True,
+        )
+    except Exception as exc:
+        LOGGER.error(
+            "CDT 流量调度本轮失败: %s",
+            compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
+        )
     return 1 if error_count else 0
+
+
+def cdt_configured(config):
+    try:
+        return bool(cdt_engine.cdt_config(config).get("enabled"))
+    except Exception:
+        return False
+
+
+def cdt_event_notifier(config):
+    """Build the ``notify(event, title, body)`` callback used by the engine."""
+    telegram = config.get("telegram", {})
+    cdt = cdt_engine.cdt_config(config)
+    enabled_events = {
+        "threshold_alarm": bool(cdt.get("notify_threshold_alarm", True)),
+        "group_change": bool(cdt.get("notify_group_change", True)),
+        "eip_replace": bool(cdt.get("notify_eip_replace", True)),
+    }
+
+    def notify(event, title, body):
+        if not enabled_events.get(event, True):
+            return
+        text = notify_templates.event_message(event, title, body)
+        try:
+            send_telegram_message(telegram, text)
+        except Exception as exc:
+            LOGGER.warning(
+                "CDT 事件通知发送失败（%s）: %s",
+                event,
+                compact_error(exc, secrets=telegram_secrets(telegram)),
+            )
+
+    return notify
+
+
+def cdt_interval_due(config, state, now=None, force=False):
+    """Respect ``check_interval_minutes`` for the scheduling round.
+
+    The scheduler ticks on the instance interval (often 60s), while the flow
+    layer may only want to re-read accounts every N minutes. Manual runs pass
+    ``force=True``.
+    """
+    if force:
+        return True
+    cdt = cdt_engine.cdt_config(config)
+    minutes = max(1, int(cdt.get("check_interval_minutes") or 5))
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    last = str(cdt_state.get("last_refresh_at") or "")
+    if not last:
+        return True
+    try:
+        previous = dt.datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True
+    now = now or dt.datetime.now().astimezone()
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=now.tzinfo)
+    return (now - previous).total_seconds() >= minutes * 60
+
+
+def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Refresh accounts, reconcile groups, execute actions, sync DDNS.
+
+    This is the single place that takes the cycle lock for flow scheduling, so
+    callers (web, bot, CLI) must not wrap it again.
+
+    Refreshing is *not* gated on ``cdt.enabled``: reading traffic, status and
+    the public IP is what the panel displays, and a user who has not opted
+    into automatic switching still needs to see it. Only the switch/DNS work
+    is skipped when scheduling is off.
+    """
+    config = config or load_config()
+    with cycle_lock() as locked:
+        if not locked:
+            LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
+            return None
+        return run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=notify_events,
+            force=force,
+        )
+
+
+def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Scheduling body; the caller must already hold the cycle lock."""
+    config = config or load_config()
+    state = load_state()
+    now = started_at or dt.datetime.now().astimezone()
+    if not cdt_interval_due(config, state, now, force=force):
+        return None
+    notify = cdt_event_notifier(config) if notify_events else None
+    result = cdt_panel.run_round(config, state, now=now, notify=notify, dry_run=dry_run)
+    if not dry_run:
+        with config_lock():
+            current = load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            current["groups"] = config.get("groups", current.get("groups", []))
+            current["domains"] = config.get("domains", current.get("domains", []))
+            # Only a real scheduling pass stamps the plan time; a refresh-only
+            # round (scheduling disabled) must not look like it planned.
+            if result and result.get("enabled"):
+                current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+            atomic_write_json(CONFIG_FILE, current, mode=0o600)
+        save_state(state)
+    if result and result.get("summary"):
+        LOGGER.info("CDT 调度%s: %s", "演练" if dry_run else "", result["summary"])
+    if result and result.get("execution") and (dry_run or notify_events):
+        if dry_run:
+            planned = (result.get("plan") or {}).get("actions") or []
+            if planned:
+                LOGGER.info("CDT 演练计划 %s 条动作", len(planned))
+        failed = result["execution"].get("failed") or []
+        if failed:
+            LOGGER.warning("CDT 调度有 %s 个动作失败", len(failed))
+    if not dry_run:
+        send_daily_report_if_due(config, now)
+    return result
+
+
+def send_daily_report_if_due(config=None, now=None):
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("daily_report_enabled", True):
+        return None
+    telegram = config.get("telegram", {})
+    # Without a token/chat id every round would log the same failure; let the
+    # operator see it once per day instead of once per cycle.
+    if not str(telegram.get("bot_token") or "").strip() or not str(
+        telegram.get("chat_id") or ""
+    ).strip():
+        return None
+    now = now or dt.datetime.now().astimezone()
+    today = now.strftime("%Y-%m-%d")
+    state = load_state()
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    if cdt_state.get("daily_report_date") == today:
+        return None
+    hour, minute = cdt_engine.parse_hhmm(cdt.get("daily_report_time") or "00:00")
+    if now.hour * 60 + now.minute < hour * 60 + minute:
+        return None
+    try:
+        chunks = cdt_panel.daily_report_chunks(config, now=now, state=state)
+    except Exception as exc:
+        LOGGER.error("CDT 日报生成失败: %s", compact_error(exc))
+        return None
+    if not chunks:
+        return None
+    for chunk in chunks:
+        try:
+            send_telegram_message(telegram, chunk["text"])
+        except Exception as exc:
+            LOGGER.warning("CDT 日报发送失败: %s", compact_error(exc))
+            return None
+    cdt_state["daily_report_date"] = today
+    state["cdt"] = cdt_state
+    save_state(state)
+    return len(chunks)
+
+
+def replace_instance_eip(config, account_id, dry_run=False):
+    """Swap one instance EIP and persist the new IP. Used by web/Bot/CLI."""
+    config = config or load_config()
+    accounts = cdt_panel.configured_accounts(config)
+    target = None
+    for account in accounts:
+        if str(account.get("id")) == str(account_id) or str(
+            account.get("instance_id")
+        ) == str(account_id):
+            target = account
+            break
+    if target is None:
+        raise cdt_panel.CdtPanelError("实例不存在: {}".format(account_id))
+    if dry_run:
+        current = cdt_panel.client_for(target).describe_eip_for_instance(
+            str(target.get("instance_id") or "")
+        )
+        return {"dry_run": True, "instance": target.get("name"), "current_eip": current}
+    result = cdt_panel.replace_eip(target, config, notify=cdt_event_notifier(config))
+    with config_lock():
+        current = load_config()
+        for entry in current.get("accounts") or []:
+            if str(entry.get("id")) == str(target.get("id")):
+                entry["public_ip"] = result["new_ip"]
+        current["domains"] = config.get("domains", current.get("domains", []))
+        atomic_write_json(CONFIG_FILE, current, mode=0o600)
+    return result
 
 
 def refresh_billing_cache(started_at=None):
