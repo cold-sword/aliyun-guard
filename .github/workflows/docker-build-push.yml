@@ -74,3 +74,24 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  notify:
+    name: Report failure
+    needs: build-and-push
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="镜像构建失败"
+          existing=$(TITLE="$title" gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title == env.TITLE) | .number')
+          [ -z "$existing" ] || exit 0
+          gh issue create --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" \
+            --body "镜像没有更新，处理后可在日志页重新运行：$RUN_URL"

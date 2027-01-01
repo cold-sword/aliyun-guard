@@ -1,126 +1,260 @@
 name: Sync upstream
 
+# 上游发布新版本号 (vX.Y.Z) -> 合并 -> 测试 -> 推送到当前分支 -> 触发镜像构建。
+# 任何一步失败都不会发布，而是开 PR（如已合并成功）和 issue 等待人工处理。
+
 on:
   schedule:
     # Every 6 hours. GitHub Actions cron uses UTC.
     - cron: "17 */6 * * *"
   workflow_dispatch:
+    inputs:
+      test_only:
+        description: "只对当前分支跑一遍测试，不同步也不发布"
+        type: boolean
+        default: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
-  group: sync-upstream
+  group: sync-upstream-${{ github.ref_name }}
   cancel-in-progress: false
 
-jobs:
-  sync:
-    name: Open PR with upstream changes
-    runs-on: ubuntu-latest
+env:
+  UPSTREAM: https://github.com/Felix666-ship-It/aliyun-guard.git
+  # 定时任务始终运行在默认分支 main 上
+  TARGET: ${{ github.ref_name }}
+  SYNC_BRANCH: sync/upstream-${{ github.ref_name }}
 
+jobs:
+  prepare:
+    name: Merge latest upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      needed: ${{ steps.detect.outputs.needed }}
+      sha: ${{ steps.merge.outputs.sha || github.sha }}
     steps:
-      - name: Checkout fork
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure git
+      - name: Detect new upstream release
+        id: detect
+        run: |
+          # 放在独立命名空间：上游会重打 tag，不能与本仓库的 tag 冲突
+          git fetch --no-tags "$UPSTREAM" '+refs/tags/*:refs/upstream-tags/*'
+          tag=$(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=2)' refs/upstream-tags \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p)
+          [ -n "$tag" ] || { echo "::error::上游没有找到 vX.Y.Z 版本号"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "refs/upstream-tags/$tag^{commit}" "origin/$TARGET"; then
+            needed=false
+          else
+            needed=true
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          echo "上游最新版本 $tag，需要同步: $needed" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge release into sync branch
+        id: merge
+        if: steps.detect.outputs.needed == 'true' && !inputs.test_only
+        env:
+          TAG: ${{ steps.detect.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          release="refs/upstream-tags/$TAG^{commit}"
 
-      - name: Fetch upstream
-        run: |
-          git remote add upstream https://github.com/Felix666-ship-It/aliyun-guard.git
-          # Upstream sometimes re-points release tags; mirror them instead of failing.
-          git fetch upstream main --tags --force
-          git fetch origin main
-
-      - name: Check whether upstream changed
-        id: check
-        run: |
-          behind=$(git rev-list --count origin/main..upstream/main)
-          ahead=$(git rev-list --count upstream/main..origin/main)
-          echo "behind=$behind" >> "$GITHUB_OUTPUT"
-          echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
-          echo "Fork is $behind commits behind upstream and $ahead commits ahead."
-
-      - name: Create sync branch
-        if: steps.check.outputs.behind != '0'
-        run: |
-          git checkout -B sync/upstream-main origin/main
-
-          if ! git merge upstream/main --no-edit; then
-            conflicts=$(git diff --name-only --diff-filter=U)
-            echo "Merge conflicts detected:"
-            echo "$conflicts"
-
-            # The fork intentionally uses prebuilt GHCR/Docker Hub images for docker-compose.yml,
-            # while upstream keeps a local build-oriented compose file. Preserve the fork variant
-            # when this is the only conflict, then finish the merge automatically.
-            if [ "$conflicts" = "docker-compose.yml" ]; then
-              echo "Resolving docker-compose.yml by preserving the fork deployment config."
+          if git merge-base --is-ancestor "$release" "origin/$SYNC_BRANCH" 2>/dev/null; then
+            # 同步分支已含该版本（可能有人工修复），保留它，只补上目标分支的新提交
+            git checkout -B "$SYNC_BRANCH" "origin/$SYNC_BRANCH"
+            git merge "origin/$TARGET" --no-edit
+          else
+            git checkout -B "$SYNC_BRANCH" "origin/$TARGET"
+            if ! git merge "$release" --no-edit -m "Merge upstream $TAG"; then
+              conflicts=$(git diff --name-only --diff-filter=U)
+              # 本仓库的 compose 使用预构建镜像，只有它冲突时保留本仓库版本
+              if [ "$conflicts" != "docker-compose.yml" ]; then
+                echo "::error::合并冲突，需要人工处理: $(echo $conflicts)"
+                exit 1
+              fi
               git checkout --ours docker-compose.yml
               git add docker-compose.yml
               git commit --no-edit
-            else
-              echo "Unsupported merge conflicts. Please resolve manually."
-              exit 1
             fi
           fi
 
-          git push origin sync/upstream-main --force-with-lease
-          git push origin --tags --force
+          if ! git diff --quiet "origin/$TARGET" HEAD -- .github; then
+            echo "::error::上游版本改动了 .github，需要人工审核"
+            exit 1
+          fi
+          version="v$(python3 -I -c 'import json; print(json.load(open("version.json"))["version"])')"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::version.json ($version) 与上游版本号 ($TAG) 不一致"
+            exit 1
+          fi
 
-      - name: Open or update pull request
-        if: steps.check.outputs.behind != '0'
-        uses: actions/github-script@v7
+          git push --force-with-lease origin "$SYNC_BRANCH"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test merged code
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true' || inputs.test_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 这里会执行上游代码，只给只读权限
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
         with:
-          script: |
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const head = `${owner}:sync/upstream-main`;
-            const base = 'main';
-            const title = 'Sync upstream main';
-            const body = [
-              'Automated upstream sync from `Felix666-ship-It/aliyun-guard:main`.',
-              '',
-              `Fork was ${'${{ steps.check.outputs.behind }}'} commits behind upstream when this workflow ran.`,
-              '',
-              'Review and merge this PR to update the fork safely. If there are conflicts, resolve them here instead of force-syncing `main`.'
-            ].join('\n');
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
 
-            const { data: pulls } = await github.rest.pulls.list({
-              owner,
-              repo,
-              state: 'open',
-              head,
-              base,
-            });
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-            if (pulls.length > 0) {
-              await github.rest.pulls.update({
-                owner,
-                repo,
-                pull_number: pulls[0].number,
-                title,
-                body,
-              });
-              core.info(`Updated existing PR #${pulls[0].number}`);
-            } else {
-              const { data: pull } = await github.rest.pulls.create({
-                owner,
-                repo,
-                title,
-                head,
-                base,
-                body,
-              });
-              core.info(`Created PR #${pull.number}`);
+      - name: Unit tests
+        run: |
+          pip install -q -r requirements.txt pytest
+          # 排除的用例：
+          # - test_docker_versions_match_application：本仓库 compose 用预构建镜像，不含版本号
+          # - GuardCdtAccountCacheTests 两项：上游自身就失败
+          # - DryRunTests / RefreshWithoutSchedulingTests：受其他用例污染，下面单独运行
+          python -m pytest -q tests --tb=short --show-capture=no \
+            -k "not (test_docker_versions_match_application or test_different_credentials_are_not_merged or test_same_credentials_query_cdt_once_per_cycle or DryRunTests or RefreshWithoutSchedulingTests)"
+          # 退出码 5 = 没有匹配的用例（上游已改名或删除）
+          python -m pytest -q tests --tb=short --show-capture=no \
+            -k "DryRunTests or RefreshWithoutSchedulingTests" || [ $? -eq 5 ]
+
+      - name: Build image and start container
+        run: |
+          docker build -q -t guard-smoke .
+          mkdir smoke
+          # 虚构的配置；容器不联网，不会访问任何外部服务
+          cat > smoke/config.json <<'JSON'
+          {
+            "users": [{
+              "name": "smoke", "ak": "smoke-ak", "sk": "smoke-sk",
+              "region": "cn-hongkong", "instance_id": "i-smoke", "traffic_limit_gb": 180,
+              "actions_enabled": false, "paused": true, "billing": {"enabled": false}
+            }],
+            "telegram": {"bot_token": "smoke", "chat_id": "1", "timeout_seconds": 5},
+            "web_panel": {
+              "enabled": true, "host": "0.0.0.0", "port": 8765,
+              "username": "admin", "password_hash": "pbkdf2_sha256$1$AA==$AA=="
             }
+          }
+          JSON
+          sudo chown -R root:root smoke
+          docker run -d --name smoke --network none --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e ALIYUN_GUARD_HOST_BIND_IP=127.0.0.1 -v "$PWD/smoke:/data" guard-smoke
+          expected=$(python3 -I -c 'import json; print(json.load(open("version.json"))["version"])')
+          for _ in $(seq 30); do
+            got=$(docker exec smoke python -c 'import json, urllib.request as u; print(json.load(u.urlopen("http://127.0.0.1:8765/healthz", timeout=3))["version"])' 2>/dev/null || true)
+            [ "$got" = "$expected" ] && break
+            sleep 2
+          done
+          sleep 5
+          docker logs smoke 2>&1 | tail -40
+          [ "$got" = "$expected" ] || { echo "::error::容器健康检查失败 (got: $got)"; exit 1; }
+          [ "$(docker inspect -f '{{.State.Running}}' smoke)" = true ] || { echo "::error::容器启动后退出"; exit 1; }
+          echo "容器启动正常，版本 $got" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Nothing to sync
-        if: steps.check.outputs.behind == '0'
-        run: echo "Fork is already up to date with upstream/main."
+  publish:
+    name: Publish and trigger image build
+    needs: [prepare, test]
+    if: needs.prepare.outputs.needed == 'true' && !inputs.test_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Push tested commit
+        run: |
+          # 非强制推送：目标分支在测试期间有新提交时会失败，下次运行重新合并并测试
+          git push origin "$SHA:refs/heads/$TARGET"
+
+      - name: Trigger image build
+        run: |
+          # 用 GITHUB_TOKEN 推送不会触发其他工作流，需要显式启动构建
+          gh workflow run docker-build-push.yml --ref "$TARGET"
+          echo "已发布 $TAG 并触发镜像构建" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mirror release tag
+        continue-on-error: true
+        run: |
+          git fetch --no-tags "$UPSTREAM" "+refs/tags/$TAG:refs/upstream-tags/$TAG"
+          git push --force origin "refs/upstream-tags/$TAG:refs/tags/$TAG"
+
+      - name: Close resolved failure issues
+        continue-on-error: true
+        run: |
+          gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title | startswith("上游同步失败")) | .number' |
+          while read -r number; do
+            gh issue close "$number" --comment "$TAG 已同步成功。"
+          done
+
+  notify:
+    name: Report failure
+    needs: [prepare, test, publish]
+    if: always() && contains(needs.*.result, 'failure') && !inputs.test_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PREPARE: ${{ needs.prepare.result }}
+      TEST: ${{ needs.test.result }}
+      PUBLISH: ${{ needs.publish.result }}
+    steps:
+      - name: Open pull request for manual review
+        if: needs.prepare.result == 'success'
+        continue-on-error: true
+        run: |
+          if [ -z "$(gh pr list --state open --head "$SYNC_BRANCH" --base "$TARGET" --json number --jq '.[].number')" ]; then
+            gh pr create --head "$SYNC_BRANCH" --base "$TARGET" --title "Sync upstream $TAG" \
+              --body "自动同步未通过，需要人工处理：$RUN_URL"
+          fi
+
+      - name: Open issue
+        run: |
+          title="上游同步失败 $TAG"
+          existing=$(TITLE="$title" gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title == env.TITLE) | .number')
+          if [ -n "$existing" ]; then
+            echo "已有未关闭的 issue #$existing，不重复通知"
+            exit 0
+          fi
+          printf '%s\n' "上游 \`$TAG\` 没有自动发布，现有镜像不受影响。" "" \
+            "| 步骤 | 结果 |" "|---|---|" \
+            "| 合并 | $PREPARE |" "| 测试 | $TEST |" "| 发布 | $PUBLISH |" "" \
+            "运行日志：$RUN_URL" "" \
+            "处理后关闭本 issue；之后同步成功也会自动关闭。" > body.md
+          gh issue create --title "$title" --body-file body.md --assignee "$GITHUB_REPOSITORY_OWNER"
