@@ -34,7 +34,8 @@ jobs:
       - name: Fetch upstream
         run: |
           git remote add upstream https://github.com/Felix666-ship-It/aliyun-guard.git
-          git fetch upstream main --tags
+          # Upstream sometimes re-points release tags; mirror them instead of failing.
+          git fetch upstream main --tags --force
           git fetch origin main
 
       - name: Check whether upstream changed
@@ -71,7 +72,7 @@ jobs:
           fi
 
           git push origin sync/upstream-main --force-with-lease
-          git push origin --tags
+          git push origin --tags --force
 
       - name: Open or update pull request
         if: steps.check.outputs.behind != '0'
